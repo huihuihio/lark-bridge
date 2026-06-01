@@ -1,6 +1,6 @@
 ---
 name: lark-bridge
-description: One-command setup of Feishu/Lark bot bridge to Claude Code. Auto-detects/installs Node.js, Claude CLI, lark-channel-bridge to a non-C drive, guides QR code scan, and configures auto-start on boot with hidden windows. Use when user wants to chat with Claude via Feishu/Lark, set up a Feishu bot, or integrate Claude with Lark.
+description: One-command setup of Feishu/Lark bot bridge to Claude Code. Auto-detects platform (Windows/macOS), installs dependencies, guides QR code scan, and configures auto-start on boot. Use when user wants to chat with Claude via Feishu/Lark, set up a Feishu bot, or integrate Claude with Lark.
 ---
 
 # Lark Channel Bridge — One-Click Setup
@@ -8,114 +8,160 @@ description: One-command setup of Feishu/Lark bot bridge to Claude Code. Auto-de
 Automates the complete setup of `lark-channel-bridge` to connect Feishu/Lark with Claude Code.
 After setup, user chats with Claude via Feishu bot — private chat or group @bot.
 
-## Prerequisites Check
+## Phase 0: Detect Platform
 
-Before starting, verify:
-1. **Feishu/Lark account** — user needs the Feishu/Lark mobile app for QR code scan
-2. **Admin rights on Windows** — needed for scheduled task (auto-start)
-
-## Step 1: Detect Node.js & Install
+First, detect the platform:
 
 ```bash
-where.exe node 2>$null || where.exe "$env:USERPROFILE\scoop\shims\node.exe" 2>$null
+# Windows: $env:OS = "Windows_NT", macOS: `uname` = "Darwin"
+uname -s 2>/dev/null || echo "Windows"
 ```
 
-If Node.js not found:
-1. Ask user which **non-C drive** to install to (check available: `Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 10GB }`)
-2. Download latest LTS from https://nodejs.org/dist/index.json → find latest `lts` version → download `node-v{VERSION}-win-x64.zip`
-3. Extract to `<DRIVE>:\Tools\nodejs`
-4. Add to user PATH permanently: `[Environment]::SetEnvironmentVariable("PATH", "$currentPath;<DRIVE>:\Tools\nodejs", "User")`
+Set `$PLATFORM = "macos"` or `$PLATFORM = "windows"`. All subsequent steps branch on this.
 
-## Step 2: Install Claude Code CLI
+---
+
+## Phase 1: Node.js ≥ 20
+
+### macOS
+
+```bash
+# Check
+which node && node --version
+
+# Install if missing
+brew install node
+# Or via nvm: nvm install 22 && nvm use 22
+```
+
+No special path handling needed — brew puts everything in `/usr/local` or `/opt/homebrew`.
+
+### Windows
+
+```bash
+where.exe node 2>$null
+```
+
+If missing:
+1. Ask user which **non-C drive** to install to (check: `Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 10GB }`)
+2. Fetch latest LTS from `https://nodejs.org/dist/index.json` → extract version → download `node-v{VERSION}-win-x64.zip`
+3. Extract to `<DRIVE>:\Tools\nodejs`
+4. Add to PATH: `[Environment]::SetEnvironmentVariable("PATH", "$currentPath;<DRIVE>:\Tools\nodejs", "User")`
+
+---
+
+## Phase 2: Claude Code CLI
+
+### macOS
+
+```bash
+npm install -g @anthropic-ai/claude-code
+claude --version
+```
+
+### Windows
 
 ```bash
 $env:PATH = "<DRIVE>:\Tools\nodejs;$env:PATH"
 npm install -g @anthropic-ai/claude-code
 ```
 
-Then add `claude.exe` bin directory to PATH:
+Then add `claude.exe` bin dir to PATH (needed for `spawn('claude')` to find `.exe` directly):
 ```powershell
 $binDir = "<DRIVE>:\Tools\nodejs\node_modules\@anthropic-ai\claude-code\bin"
 [Environment]::SetEnvironmentVariable("PATH", "$currentPath;$binDir", "User")
 ```
 
-**Why:** `spawn('claude')` on Windows needs to find `claude.exe` directly (not `.cmd` wrapper) because `child_process.spawn` without `shell: true` can't resolve `.cmd` files.
+---
 
-## Step 3: Install lark-channel-bridge Globally
+## Phase 3: lark-channel-bridge (Global Install)
+
+**Must use global install, not npx.** The `start` command hardcodes the binary path; npx cache gets GC'd.
+
+### macOS
+
+```bash
+npm install -g lark-channel-bridge
+```
+
+### Windows
 
 ```bash
 $env:PATH = "<DRIVE>:\Tools\nodejs\node_modules\@anthropic-ai\claude-code\bin;<DRIVE>:\Tools\nodejs;$env:PATH"
 npm install -g lark-channel-bridge
 ```
 
-> ⚠️ Must be global install, NOT `npx`. `start` command hardcodes the binary path in the scheduled task; npx cache gets GC'd and the task breaks.
+---
 
-## Step 4: Initial App Creation (QR Code)
-
-Run the `run` command first to create the Feishu app:
+## Phase 4: Create Feishu App (QR Code Scan)
 
 ```bash
-$env:PATH = "<DRIVE>:\Tools\nodejs\node_modules\@anthropic-ai\claude-code\bin;<DRIVE>:\Tools\nodejs;$env:PATH"
 lark-channel-bridge run
 ```
 
-This will:
-1. Print a QR code and a browser link
-2. User scans with Feishu app (or opens browser link)
-3. Creates a PersonalAgent app automatically
-4. Saves config to `~/.lark-channel/config.json`
+This prints a QR code + browser link. User scans with Feishu app.
+- Creates a PersonalAgent app automatically
+- Saves config to `~/.lark-channel/config.json`
+- QR code valid ~60 minutes
 
-Tell the user: "Scan the QR code with Feishu App, or open the browser link. QR code expires in 60 minutes."
+**Tell the user:** "Scan the QR code with Feishu App, or open the browser link."
 
-After success, show App ID and remind user this process runs in foreground — closing terminal kills it. We'll fix this with `start` next.
+After success, note the App ID. This process runs in foreground — closing terminal kills it. We fix that with `start` next.
 
-## Step 5: Fix windowsHide (Windows Only)
+---
 
-The bridge uses `spawn(this.binary, ...)` without `windowsHide: true`, so each Claude invocation opens a visible console window. Patch the bridge code:
+## Phase 5: Start as Background Service
 
-In `<DRIVE>:\Tools\nodejs\node_modules\lark-channel-bridge\dist\cli.js`:
+### macOS (launchd)
 
-1. Find: `const child = spawn(this.binary, ["--version"], { stdio: "ignore" });`
-   Replace with: `const child = spawn(this.binary, ["--version"], { stdio: "ignore", windowsHide: true });`
+The `start` command auto-registers a launchd user agent at `~/Library/LaunchAgents/ai.lark-channel-bridge.bot.plist`.
+It auto-starts on login and respawns on crash.
 
-2. Find: `const child = spawn(this.binary, args, {\n      cwd: opts.cwd,\n      env: { ...process.env, LARK_CHANNEL: "1" },\n      stdio: ["ignore", "pipe", "pipe"]\n    });`
-   Replace with same but add `windowsHide: true` after `stdio` line.
+```bash
+lark-channel-bridge start
+```
 
-## Step 6: Create Detached Launcher Scripts
+Done. Nothing else needed.
 
-### VBS Launcher (`~/.lark-channel/daemon-launcher.vbs`):
+### Windows (Task Scheduler + detached process)
+
+The `start` command registers a Task Scheduler task `LarkChannelBridge.Bot`. But it needs fixes for hidden operation:
+
+**5a. windowsHide patch** — Prevents Claude CLI from opening visible console windows each time it processes a message.
+
+In `<DRIVE>:\Tools\nodejs\node_modules\lark-channel-bridge\dist\cli.js`, add `windowsHide: true` to two spawn calls:
+
+1. Line ~1180: `const child = spawn(this.binary, ["--version"], { stdio: "ignore" });`
+   → `{ stdio: "ignore", windowsHide: true }`
+
+2. Line ~1199: `spawn(this.binary, args, { cwd: ..., env: ..., stdio: [...] })`
+   → add `windowsHide: true` inside the options object
+
+**5b. VBS detached launcher** — Write `~/.lark-channel/daemon-launcher.vbs`:
 
 ```vbscript
 Set WshShell = CreateObject("WScript.Shell")
 Set WshEnv = WshShell.Environment("PROCESS")
-WshEnv("NODE_OPTIONS") = "--require C:\Users\<USER>\.lark-channel\hide-windows.js"
 WshEnv("PATH") = "<DRIVE>:\Tools\nodejs\node_modules\@anthropic-ai\claude-code\bin;<DRIVE>:\Tools\nodejs;" & WshEnv("PATH")
-WshShell.Run """<DRIVE>:\Tools\nodejs\node.exe"" ""<DRIVE>:\Tools\nodejs\node_modules\lark-channel-bridge\bin\lark-channel-bridge.mjs"" run >> ""C:\Users\<USER>\.lark-channel\logs\daemon-stdout.log"" 2>> ""C:\Users\<USER>\.lark-channel\logs\daemon-stderr.log""", 0, False
+WshShell.Run """<DRIVE>:\Tools\nodejs\node.exe"" ""<DRIVE>:\Tools\nodejs\node_modules\lark-channel-bridge\bin\lark-channel-bridge.mjs"" run >> ""%USERPROFILE%\.lark-channel\logs\daemon-stdout.log"" 2>> ""%USERPROFILE%\.lark-channel\logs\daemon-stderr.log""", 0, False
 ```
 
-The `0` means window hidden. The VBS exits immediately, leaving node as an orphan process — completely detached from any window.
+(The `0` means hidden window. VBS exits immediately, node becomes detached orphan.)
 
-### CMD Launcher (`~/.lark-channel/daemon-launcher.cmd`):
+**5c. CMD entry point** — Write `~/.lark-channel/daemon-launcher.cmd`:
 
 ```batch
 @echo off
-wscript.exe //B "C:\Users\<USER>\.lark-channel\daemon-launcher.vbs"
+wscript.exe //B "%USERPROFILE%\.lark-channel\daemon-launcher.vbs"
 ```
 
-## Step 7: Handle PowerShell Execution Policy
-
-On many Windows systems, `.ps1` execution is blocked. Use `.cmd` wrappers to bypass:
+**5d. Handle PowerShell execution policy** — On many Windows systems `.ps1` is blocked. Use `.cmd` wrappers:
 
 ```powershell
-# Use .cmd instead of bare command
 & "<DRIVE>:\Tools\nodejs\lark-channel-bridge.cmd" start
 ```
 
-Optionally offer: `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser`
-
-## Step 8: Start the Service
-
-Launch via **elevated** PowerShell (required for Task Scheduler registration):
+**5e. Launch `start` via elevated PowerShell** (required for Task Scheduler):
 
 ```powershell
 $script = @'
@@ -126,59 +172,61 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
 Start-Process powershell -Verb RunAs -ArgumentList "-NoExit", "-EncodedCommand", $encoded
 ```
 
-The `start` command:
-- Registers scheduled task `LarkChannelBridge.Bot` (ONLOGON trigger)
-- Creates `~/.lark-channel/daemon-launcher.cmd` (overwrite with our VBS version after)
-- Starts the daemon immediately
+**5f. After `start` completes**, replace `daemon-launcher.cmd` with the VBS-calling version from 5c. The `start` command overwrites it, so always re-apply after `start`.
 
-**After `start` completes:**
-1. Replace `daemon-launcher.cmd` with our version (from Step 6) that calls VBS
-2. The bot should now be connected — test by sending a message in Feishu
+---
 
-## Step 9: Verify
+## Phase 6: Verify
 
-Check everything is working:
+### macOS
+
+```bash
+pgrep -f lark-channel-bridge
+tail -5 ~/.lark-channel/logs/daemon-stdout.log
+```
+
+### Windows
+
 ```powershell
-# Daemon should be running
-Get-Process node -ErrorAction SilentlyContinue
-
-# Scheduled task should exist
+Get-Process node
 Get-ScheduledTask -TaskName "LarkChannelBridge.Bot"
-
-# Bot should show as connected
 Get-Content ~\.lark-channel\logs\daemon-stdout.log -Tail 5
 ```
 
+Bot should show: `已连接 bot: <name> (cli_xxx) agent: Claude Code`
+
+---
+
+## Phase 7: Post-Setup
+
 Tell the user:
 - **Now:** Bot is online. Send a message in Feishu to test.
-- **After reboot:** Daemon auto-starts on login. Nothing to do.
-- **All PowerShell windows can be closed** — daemon is detached.
+- **After reboot:** Auto-starts on login. Nothing to do.
+- **All terminal windows can be closed** — daemon is detached.
 
-## Post-Setup: Group Chat
+### Group Chat
 
-To use bot in groups:
-1. Add the Feishu app to the group (群设置 → 添加机器人)
+1. Add the Feishu app to the group
 2. In that group, send: `@bot /invite group`
-3. Now anyone in the group can `@bot` to chat
+
+---
 
 ## Troubleshooting
 
-| Symptom | Likely Cause | Fix |
-|---------|-------------|-----|
-| "未找到 claude CLI" | `claude.exe` bin dir not in daemon PATH | Check daemon-launcher.vbs PATH includes `claude-code\bin` |
-| Bot not responding | Daemon died | Run `Start-ScheduledTask -TaskName "LarkChannelBridge.Bot"` |
-| Console windows popping up | windowsHide patch not applied | Re-check Step 5 edits in cli.js |
-| "Access is denied" on start | Not running as admin | Must use elevated PowerShell for `start` |
-| Bot connects but no reply | Claude CLI not logged in | Run `claude` once to check login status |
-| Daemon dies after closing window | Old CMD launcher (not VBS) | Ensure daemon-launcher.cmd calls the VBS version |
+### macOS
 
-## Key Files After Setup
+| Symptom | Fix |
+|---------|-----|
+| Bot not responding | `launchctl kickstart gui/$UID/ai.lark-channel-bridge.bot` |
+| "claude not found" | `which claude` — ensure npm global bin in PATH |
+| Daemon keeps dying | `tail -50 ~/.lark-channel/logs/daemon-stderr.log` |
 
-| File | Purpose |
-|------|---------|
-| `~/.lark-channel/config.json` | App credentials |
-| `~/.lark-channel/daemon-launcher.cmd` | Task Scheduler entry point → calls VBS |
-| `~/.lark-channel/daemon-launcher.vbs` | Detached node launcher (hidden) |
-| `~/.lark-channel/logs/daemon-stdout.log` | Bot activity log |
-| `~/.lark-channel/logs/daemon-stderr.log` | Error log |
-| `<DRIVE>:\Tools\nodejs\node_modules\lark-channel-bridge\dist\cli.js` | Bridge code (patched) |
+### Windows
+
+| Symptom | Fix |
+|---------|-----|
+| "未找到 claude CLI" | Add `claude-code\bin` to PATH in daemon-launcher.vbs |
+| Bot not responding | `Start-ScheduledTask -TaskName "LarkChannelBridge.Bot"` |
+| Console windows popping up | windowsHide patch not applied (Phase 5a) |
+| Daemon dies after closing window | daemon-launcher.cmd must call VBS version (Phase 5c) |
+| "Access is denied" on start | Must use elevated PowerShell (Phase 5e) |
